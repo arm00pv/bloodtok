@@ -1,0 +1,384 @@
+namespace bloodtok.server
+
+// Native Blood HTTP/1.1 Keep-Alive Tokenizer Service + Interactive Color-Coded Token Visualizer (`/ui`).
+// Endpoints:
+//   GET  /health       -> Engine health & loaded vocabulary metadata
+//   GET  /stats        -> Request, token, and byte throughput telemetry
+//   GET  /ui           -> Dark Interactive BPE Token Visualizer & Exact Budget Chunker
+//   POST /v1/encode    -> Encode text into BPE token IDs + per-token string pieces
+//   POST /v1/decode    -> Decode `[u32]` token IDs back to exact UTF-8 text
+//   POST /v1/count     -> Exact token & byte count
+//   POST /v1/truncate  -> Truncate text to strictly `<= max_tokens` on a valid UTF-8 boundary
+//   POST /v1/chunk     -> Exact token-budgeted overlapping chunker
+
+pub struct TokenizerServer {
+    pub vocab: bloodtok.bpe.BpeVocab
+    pub requests_served: u64
+    pub tokens_emitted: u64
+    pub bytes_processed: u64
+}
+
+pub fn TokenizerServer.new(move vocab: bloodtok.bpe.BpeVocab) -> TokenizerServer {
+    TokenizerServer {
+        vocab: move vocab
+        requests_served: 0
+        tokens_emitted: 0
+        bytes_processed: 0
+    }
+}
+
+pub struct HttpResponse {
+    pub status: u16
+    pub content_type: str
+    pub body: str
+}
+
+priv fn json_ok(body: str) -> HttpResponse {
+    HttpResponse { status: 200, content_type: "application/json", body: body.clone() }
+}
+
+priv fn json_err(status: u16, msg: str) -> HttpResponse {
+    let out = std.bytes.Bytes.with_capacity(msg.len() + 32)
+    out.push_str("{\"error\":")
+    bloodtok.pretok.push_json_str(mut out, msg)
+    out.push_byte('}')
+    HttpResponse { status, content_type: "application/json", body: out.to_str() ?? "{}" }
+}
+
+priv fn status_text(code: u16) -> str {
+    if code == 200 { "OK" }
+    else if code == 400 { "Bad Request" }
+    else if code == 404 { "Not Found" }
+    else { "Internal Server Error" }
+}
+
+priv fn handle_health(srv: TokenizerServer) -> HttpResponse {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str("{\"status\":\"ok\",\"engine\":\"bloodtok\",\"version\":\"0.1.0\",\"vocab\":")
+    bloodtok.pretok.push_json_str(mut out, srv.vocab.name)
+    out.push_str(",\"vocab_size\":")
+    out.push_u64(srv.vocab.vocab_size())
+    out.push_str(",\"merges\":")
+    out.push_u64(srv.vocab.merge_list.len())
+    out.push_byte('}')
+    json_ok(out.to_str() ?? "{}")
+}
+
+priv fn handle_stats(srv: TokenizerServer) -> HttpResponse {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"engine\":\"bloodtok\",\"version\":\"0.1.0\",\"vocab\":")
+    bloodtok.pretok.push_json_str(mut out, srv.vocab.name)
+    out.push_str(",\"vocab_size\":")
+    out.push_u64(srv.vocab.vocab_size())
+    out.push_str(",\"merges\":")
+    out.push_u64(srv.vocab.merge_list.len())
+    out.push_str(",\"special_tokens\":")
+    out.push_u64(srv.vocab.special_names.len())
+    out.push_str(",\"requests_served\":")
+    out.push_u64(srv.requests_served)
+    out.push_str(",\"tokens_emitted\":")
+    out.push_u64(srv.tokens_emitted)
+    out.push_str(",\"bytes_processed\":")
+    out.push_u64(srv.bytes_processed)
+    out.push_byte('}')
+    json_ok(out.to_str() ?? "{}")
+}
+
+priv fn handle_encode(mut srv: TokenizerServer, body: str) -> HttpResponse {
+    let cur = std.json.Cursor.new(body)
+    let parsed: Option<(str, bool)> = try {
+        let text = cur.str_or("text", "")?
+        let allow_special = cur.bool_or("allow_special", true)?
+        Option<(str, bool)>.Some((text, allow_special))
+    } catch {
+        std.json.Bad { .. } => Option<(str, bool)>.None
+    }
+    let Some(inp) = parsed else { return json_err(400, "Invalid JSON: expected {\"text\": \"...\"}") }
+    let text = inp.0
+    let ids = if inp.1 {
+        bloodtok.bpe.encode_with_special(srv.vocab, text)
+    } else {
+        bloodtok.bpe.encode(srv.vocab, text)
+    }
+    srv.requests_served += 1
+    srv.tokens_emitted += ids.len()
+    srv.bytes_processed += text.len()
+
+    let out = std.bytes.Bytes.with_capacity(ids.len() * 18 + 160)
+    out.push_str("{\"vocab\":")
+    bloodtok.pretok.push_json_str(mut out, srv.vocab.name)
+    out.push_str(",\"count\":")
+    out.push_u64(ids.len())
+    out.push_str(",\"bytes\":")
+    out.push_u64(text.len())
+    out.push_str(",\"tokens\":[")
+    for i in 0..ids.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_u64(ids[i].to_u64())
+    }
+    out.push_str("],\"pieces\":[")
+    for i in 0..ids.len() {
+        if i > 0 { out.push_byte(',') }
+        let piece = bloodtok.bpe.decode_str(srv.vocab, [ids[i]])
+        bloodtok.pretok.push_json_str(mut out, piece)
+    }
+    out.push_str("]}")
+    json_ok(out.to_str() ?? "{}")
+}
+
+priv fn handle_decode(mut srv: TokenizerServer, body: str) -> HttpResponse {
+    let cur = std.json.Cursor.new(body)
+    let ids_opt: Option<Vec<u32>> = try {
+        let ids: Vec<u32> = []
+        if cur.opt_field("tokens")? is .Some(arr) {
+            let iter = arr
+            while iter.next_elem()? is .Some(el) {
+                let id = el.as_u64()?.to_u32()
+                ids.push(id)
+            }
+        }
+        Option<Vec<u32>>.Some(ids)
+    } catch {
+        std.json.Bad { .. } => Option<Vec<u32>>.None
+    }
+    let Some(ids) = ids_opt else { return json_err(400, "Invalid JSON: expected {\"tokens\": [1,2,3]}") }
+    let txt = bloodtok.bpe.decode_str(srv.vocab, ids)
+    srv.requests_served += 1
+    srv.bytes_processed += txt.len()
+    let out = std.bytes.Bytes.with_capacity(txt.len() + 64)
+    out.push_str("{\"text\":")
+    bloodtok.pretok.push_json_str(mut out, txt)
+    out.push_str(",\"bytes\":")
+    out.push_u64(txt.len())
+    out.push_byte('}')
+    json_ok(out.to_str() ?? "{}")
+}
+
+priv fn handle_count(mut srv: TokenizerServer, body: str) -> HttpResponse {
+    let cur = std.json.Cursor.new(body)
+    let text_opt: Option<str> = try {
+        Option<str>.Some(cur.str_or("text", "")?)
+    } catch {
+        std.json.Bad { .. } => Option<str>.None
+    }
+    let Some(text) = text_opt else { return json_err(400, "Invalid JSON: expected {\"text\": \"...\"}") }
+    let count = bloodtok.bpe.count_tokens(srv.vocab, text)
+    srv.requests_served += 1
+    srv.tokens_emitted += count
+    srv.bytes_processed += text.len()
+    let out = std.bytes.Bytes.with_capacity(96)
+    out.push_str("{\"count\":")
+    out.push_u64(count)
+    out.push_str(",\"bytes\":")
+    out.push_u64(text.len())
+    out.push_byte('}')
+    json_ok(out.to_str() ?? "{}")
+}
+
+priv fn handle_truncate(mut srv: TokenizerServer, body: str) -> HttpResponse {
+    let cur = std.json.Cursor.new(body)
+    let parsed: Option<(str, u64)> = try {
+        let text = cur.str_or("text", "")?
+        let max_tokens = cur.u64_or("max_tokens", 64)?
+        Option<(str, u64)>.Some((text, max_tokens))
+    } catch {
+        std.json.Bad { .. } => Option<(str, u64)>.None
+    }
+    let Some(inp) = parsed else { return json_err(400, "Invalid JSON: expected {\"text\":\"...\",\"max_tokens\":64}") }
+    let truncated = bloodtok.bpe.truncate_to_budget(srv.vocab, inp.0, inp.1)
+    let final_cnt = bloodtok.bpe.count_tokens(srv.vocab, truncated)
+    srv.requests_served += 1
+    srv.tokens_emitted += final_cnt
+    srv.bytes_processed += inp.0.len()
+    let out = std.bytes.Bytes.with_capacity(truncated.len() + 96)
+    out.push_str("{\"text\":")
+    bloodtok.pretok.push_json_str(mut out, truncated)
+    out.push_str(",\"token_count\":")
+    out.push_u64(final_cnt)
+    out.push_str(",\"max_tokens\":")
+    out.push_u64(inp.1)
+    out.push_byte('}')
+    json_ok(out.to_str() ?? "{}")
+}
+
+priv fn handle_chunk(mut srv: TokenizerServer, body: str) -> HttpResponse {
+    let cur = std.json.Cursor.new(body)
+    let parsed: Option<(str, u64, u64)> = try {
+        let text = cur.str_or("text", "")?
+        let max_tokens = cur.u64_or("max_tokens", 64)?
+        let overlap = cur.u64_or("overlap", 8)?
+        Option<(str, u64, u64)>.Some((text, max_tokens, overlap))
+    } catch {
+        std.json.Bad { .. } => Option<(str, u64, u64)>.None
+    }
+    let Some(inp) = parsed else { return json_err(400, "Invalid JSON: expected {\"text\":\"...\",\"max_tokens\":64,\"overlap\":8}") }
+    let chunks = bloodtok.bpe.chunk_by_token_budget(srv.vocab, inp.0, inp.1, inp.2)
+    srv.requests_served += 1
+    srv.bytes_processed += inp.0.len()
+
+    let out = std.bytes.Bytes.with_capacity(inp.0.len() + chunks.len() * 64 + 64)
+    out.push_str("{\"chunk_count\":")
+    out.push_u64(chunks.len())
+    out.push_str(",\"chunks\":[")
+    for i in 0..chunks.len() {
+        if i > 0 { out.push_byte(',') }
+        let c = chunks[i]
+        out.push_str("{\"index\":")
+        out.push_u64(c.index)
+        out.push_str(",\"token_count\":")
+        out.push_u64(c.token_count)
+        out.push_str(",\"text\":")
+        bloodtok.pretok.push_json_str(mut out, c.text)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    json_ok(out.to_str() ?? "{}")
+}
+
+pub fn render_ui_html() -> str {
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>BloodTok v0.1.0 — Native Blood BPE Tokenizer Visualizer</title><style>body{margin:0;background:#090b12;color:#e6edf3;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;line-height:1.5}header{padding:20px 28px;border-bottom:1px solid #1e2636;background:linear-gradient(120deg,#10142a,#1c1427);display:flex;justify-content:space-between;align-items:center}h1{margin:0;font-size:20px}.badge{background:#172554;color:#93c5fd;border:1px solid #2563eb;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600}main{max-width:1120px;margin:24px auto;padding:0 20px;display:grid;gap:16px}.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}.card{background:#111624;border:1px solid #1f293d;border-radius:12px;padding:16px}.kpi-v{font-size:26px;font-weight:700;margin-top:4px;color:#fbbf24}.kpi-l{font-size:12px;color:#8b949e;text-transform:uppercase;letter-spacing:.6px}textarea,input{width:100%;box-sizing:border-box;background:#0a0e18;color:#e6edf3;border:1px solid #273247;border-radius:8px;padding:10px;font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:6px 0 10px}button{background:#6366f1;color:#fff;border:none;border-radius:8px;padding:9px 16px;font-weight:600;cursor:pointer}button:hover{background:#4f46e5}.tokbox{background:#0a0d14;border:1px solid #1d2638;border-radius:8px;padding:14px;min-height:80px;font-family:ui-monospace,Consolas,monospace;font-size:14px;line-height:2;white-space:pre-wrap}.tok{padding:2px 4px;border-radius:4px;margin:1px;display:inline-block}pre{background:#0a0d14;border:1px solid #1d2638;border-radius:8px;padding:12px;overflow:auto;font-size:12px;max-height:220px}</style></head><body><header><div><h1>BloodTok <span style=\"color:#fbbf24\">v0.1.0</span> — Native Blood Byte-Level BPE Tokenizer</h1><div style=\"font-size:12px;color:#8b949e\">Zero-Regex O(N) Pre-Tokenizer • Byte-Exact Lossless BPE • Tiktoken Loader • BLAKE3 .btok</div></div><span id=\"vocabBadge\" class=\"badge\">LOADING VOCAB...</span></header><main><section class=\"kpis\"><div class=\"card\"><div class=\"kpi-l\">Tokens</div><div id=\"kTok\" class=\"kpi-v\">0</div></div><div class=\"card\"><div class=\"kpi-l\">UTF-8 Bytes</div><div id=\"kBytes\" class=\"kpi-v\">0</div></div><div class=\"card\"><div class=\"kpi-l\">Bytes / Token</div><div id=\"kRatio\" class=\"kpi-v\">0.00</div></div><div class=\"card\"><div class=\"kpi-l\">Vocab Size</div><div id=\"kVocab\" class=\"kpi-v\">0</div></div></section><section class=\"card\"><h3 style=\"margin-top:0\">Interactive BPE Token Visualizer</h3><textarea id=\"txt\" rows=\"4\">pub fn zapd_propose_block(ctx: ContextFrame) -> Vec&lt;u32&gt; { // ZapD + VaultIR + CageMCP + BloodTok 2026! &lt;|im_end|&gt; }</textarea><button onclick=\"runEnc()\">Tokenize Live</button><div id=\"viz\" class=\"tokbox\" style=\"margin-top:12px\"></div><pre id=\"idsOut\" style=\"margin-top:10px\">[]</pre></section></main><script>const colors=['#312e81','#064e3b','#7c2d12','#4c1d95','#1e3a8a','#713f12'];async function loadStats(){const s=await (await fetch('/stats')).json();document.getElementById('vocabBadge').textContent=s.vocab+' ('+s.vocab_size+' tokens)';document.getElementById('kVocab').textContent=s.vocab_size;}async function runEnc(){const t=document.getElementById('txt').value;const r=await (await fetch('/v1/encode',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:t})})).json();document.getElementById('kTok').textContent=r.count;document.getElementById('kBytes').textContent=r.bytes;document.getElementById('kRatio').textContent=r.count?(r.bytes/r.count).toFixed(2):'0.00';const v=document.getElementById('viz');v.innerHTML=(r.pieces||[]).map((p,i)=>'<span class=\"tok\" style=\"background:'+colors[i%colors.length]+'\" title=\"id='+r.tokens[i]+'\">'+p.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\\n/g,'↵\\n')+'</span>').join('');document.getElementById('idsOut').textContent=JSON.stringify(r.tokens);}loadStats();runEnc();</script></body></html>"
+}
+
+/// Pure HTTP router for BloodTok (tested directly in-memory and served over TCP).
+pub fn handle_request(
+    mut srv: TokenizerServer,
+    method: str,
+    path: str,
+    body: str,
+) -> HttpResponse {
+    if method == "GET" && path == "/health" { return handle_health(srv) }
+    if method == "GET" && path == "/stats" { return handle_stats(srv) }
+    if method == "GET" && (path == "/" || path == "/ui") {
+        return HttpResponse { status: 200, content_type: "text/html; charset=utf-8", body: render_ui_html() }
+    }
+    if method == "POST" && path == "/v1/encode" { return handle_encode(mut srv, body) }
+    if method == "POST" && path == "/v1/decode" { return handle_decode(mut srv, body) }
+    if method == "POST" && path == "/v1/count" { return handle_count(mut srv, body) }
+    if method == "POST" && path == "/v1/truncate" { return handle_truncate(mut srv, body) }
+    if method == "POST" && path == "/v1/chunk" { return handle_chunk(mut srv, body) }
+    json_err(404, "Unknown endpoint: ${method} ${path}")
+}
+
+priv fn parse_content_length(headers_str: str) -> u64 {
+    let lines = headers_str.lines()
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("Content-Length:") || line.starts_with("content-length:") {
+            let parts = line.split(":")
+            if parts.len() >= 2 {
+                return std.num.parse_u64(parts[1].trim()) ?? 0
+            }
+        }
+    }
+    0
+}
+
+priv fn client_wants_close(headers_str: str) -> bool {
+    let lines = headers_str.lines()
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("Connection:") || line.starts_with("connection:") {
+            if line.contains("close") || line.contains("Close") { return true }
+        }
+    }
+    false
+}
+
+priv fn read_http_request(fd: std.os.Fd) -> Option<(str, str, str, bool)> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let hdr_end: u64 = std.u64.MAX
+    let content_len: u64 = 0
+    for _i in 0..256 {
+        let n = std.sys.Net.recv(fd, mut buf) catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if n == 0 { break }
+        let raw_str = buf.to_str() ?? ""
+        if hdr_end == std.u64.MAX {
+            if (try raw_str.find("\r\n\r\n")).ok() is .Some(pos) {
+                hdr_end = pos + 4
+                let hv: view str = raw_str[0..pos]
+                content_len = parse_content_length(hv.to_owned())
+            }
+        }
+        if hdr_end != std.u64.MAX && buf.len() >= hdr_end + content_len { break }
+        if buf.len() > 2_097_152 { break }
+    }
+    if hdr_end == std.u64.MAX { return .None }
+    let full = buf.to_str() ?? ""
+    let hv: view str = full[0..(hdr_end - 4)]
+    let hdr_owned = hv.to_owned()
+    let wants_close = client_wants_close(hdr_owned)
+    let lines = hdr_owned.lines()
+    if lines.is_empty() { return .None }
+    let parts = lines[0].trim().split(" ")
+    if parts.len() < 2 { return .None }
+    let method = parts[0].clone()
+    let raw_path = parts[1].clone()
+    let path: str = if (try raw_path.find("?")).ok() is .Some(q) {
+        let p: view str = raw_path[0..q]
+        p.to_owned()
+    } else {
+        raw_path
+    }
+    let body_end = std.num.min(full.len(), hdr_end + content_len)
+    let bv: view str = full[hdr_end..body_end]
+    .Some((method, path, bv.to_owned(), wants_close))
+}
+
+priv fn write_http_response(fd: std.os.Fd, resp: HttpResponse, keep_alive: bool) -> bool needs { std.sys.Net, std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(resp.body.len() + 224)
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(resp.status.to_u64())
+    out.push_byte(' ')
+    out.push_str(status_text(resp.status))
+    out.push_str("\r\nContent-Type: ")
+    out.push_str(resp.content_type)
+    out.push_str("\r\nContent-Length: ")
+    out.push_u64(resp.body.len())
+    out.push_str("\r\nX-BloodTok-Version: 0.1.0")
+    if keep_alive {
+        out.push_str("\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n")
+    } else {
+        out.push_str("\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n")
+    }
+    out.push_str(resp.body)
+    std.sys.Net.send(fd, out) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bloodtok: client closed connection during write")
+            return false
+        }
+    }
+    true
+}
+
+/// Start the native Blood HTTP/1.1 Keep-Alive BloodTok tokenizer server.
+pub fn serve_http(
+    mut srv: TokenizerServer,
+    port: u16,
+) needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+
+    std.sys.Stdio.write_out("BloodTok v0.1.0 Byte-Level BPE Server (Blood Native) listening on http://127.0.0.1:${port}\n")?
+    std.sys.Stdio.write_out("  Visualizer UI : http://127.0.0.1:${port}/ui\n")?
+    std.sys.Stdio.write_out("  Loaded Vocab  : ${srv.vocab.name} (${srv.vocab.vocab_size()} tokens, ${srv.vocab.merge_list.len()} merges)\n")?
+
+    loop (served: u64 = 0) {
+        let client_res = try std.sys.Net.accept(listener)
+        match move client_res {
+            .Ok(conn) => {
+                for _i in 0..500 {
+                    let Some(req) = read_http_request(conn) else { break }
+                    let keep_alive = !req.3
+                    let resp = handle_request(mut srv, req.0, req.1, req.2)
+                    if !write_http_response(conn, resp, keep_alive) || !keep_alive { break }
+                }
+                std.sys.Net.close_quiet(move conn)
+                continue(served + 1)
+            }
+            .Err(_) => break
+        }
+    }
+}

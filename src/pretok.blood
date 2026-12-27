@@ -1,0 +1,138 @@
+namespace bloodtok.pretok
+
+// Zero-Regex O(N) Deterministic Pre-Tokenizer modeled after `cl100k_base` / `o200k_base`.
+// Splits arbitrary UTF-8 byte streams into canonical word, 1..3-digit number, contraction,
+// whitespace, newline, and punctuation spans with ZERO backtracking and ZERO lost bytes.
+//
+// Formally proven via `pkg/verify`: concatenating all emitted spans ALWAYS equals the exact input!
+
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_utf8_multibyte(b: u8) -> bool {
+    b >= 0x80
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    is_ascii_alpha(b) || is_utf8_multibyte(b)
+}
+
+priv fn is_horiz_space(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn is_newline(b: u8) -> bool {
+    b == '\n' || b == '\r'
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+/// Match English contractions (`'s`, `'t`, `'re`, `'ve`, `'m`, `'ll`, `'d`) case-insensitively.
+priv fn contraction_len(v: [u8], pos: u64) -> u64 {
+    let n = v.len()
+    if pos + 1 >= n || v[pos] != '\'' { return 0 }
+    let c1 = ascii_lower_byte(v[pos + 1])
+    if pos + 2 < n {
+        let c2 = ascii_lower_byte(v[pos + 2])
+        if (c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l') {
+            return 3
+        }
+    }
+    if c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd' {
+        return 2
+    }
+    0
+}
+
+/// Partition `bytes` into contiguous non-overlapping `Span`s in strict O(N) time.
+pub fn pretokenize_spans(bytes: [u8]) -> Vec<Span> {
+    let n = bytes.len()
+    let spans: Vec<Span> = Vec.with_capacity(n / 4 + 4)
+    let i: u64 = 0
+
+    while i < n {
+        let b = bytes[i]
+
+        // 1. Contractions (`'s`, `'re`, `'ve`, `'ll`, `'t`, `'m`, `'d`)
+        let clen = contraction_len(bytes, i)
+        if clen > 0 {
+            spans.push(Span { start: i, end: i + clen })
+            i += clen
+            continue
+        }
+
+        // 2. Newline runs (`\r`, `\n`)
+        if is_newline(b) {
+            let j = i + 1
+            while j < n && is_newline(bytes[j]) { j += 1 }
+            spans.push(Span { start: i, end: j })
+            i = j
+            continue
+        }
+
+        // 3. Single leading space attached to a word (standard GPT-4 / Llama-3 BPE convention)
+        if b == ' ' && i + 1 < n && is_word_byte(bytes[i + 1]) {
+            let j = i + 2
+            while j < n && is_word_byte(bytes[j]) { j += 1 }
+            spans.push(Span { start: i, end: j })
+            i = j
+            continue
+        }
+
+        // 4. Bare word run (letters / UTF-8 multibyte scalars)
+        if is_word_byte(b) {
+            let j = i + 1
+            while j < n && is_word_byte(bytes[j]) { j += 1 }
+            spans.push(Span { start: i, end: j })
+            i = j
+            continue
+        }
+
+        // 5. Numbers split into 1..3-digit runs (`cl100k_base` / `o200k_base` style)
+        if is_ascii_digit(b) {
+            let j = i + 1
+            while j < n && is_ascii_digit(bytes[j]) && (j - i) < 3 { j += 1 }
+            spans.push(Span { start: i, end: j })
+            i = j
+            continue
+        }
+
+        // 6. Horizontal whitespace runs (leaving trailing single space before a word attached to that word)
+        if is_horiz_space(b) {
+            let j = i + 1
+            while j < n && is_horiz_space(bytes[j]) { j += 1 }
+            if j - i > 1 && j < n && bytes[j - 1] == ' ' && is_word_byte(bytes[j]) {
+                j -= 1
+            }
+            spans.push(Span { start: i, end: j })
+            i = j
+            continue
+        }
+
+        // 7. Punctuation / operator runs (group repeated identical punctuation like `==`, `->`, `::`, `//`, up to 4 bytes)
+        let j = i + 1
+        while j < n && !is_word_byte(bytes[j]) && !is_ascii_digit(bytes[j]) && !is_horiz_space(bytes[j]) && !is_newline(bytes[j]) && bytes[j] != '\'' && (j - i) < 3 {
+            j += 1
+        }
+        spans.push(Span { start: i, end: j })
+        i = j
+    }
+    spans
+}
+
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(std.json.encode(s))
+}

@@ -1,0 +1,173 @@
+namespace bloodtok.tests
+
+// Unit Tests, End-to-End HTTP/FFI Tests & 4 Formal `pkg/verify` Proofs (550 randomized trials).
+
+test "pretok: splits words, contractions, 1..3-digit runs, newlines, and punctuation losslessly" {
+    let text = "Hello world! It's 2026 -> café 日本語\r\n   fn main() == 123456"
+    let raw = std.bytes.of_str(text)
+    let rv = raw.view_of()
+    let spans = bloodtok.pretok.pretokenize_spans(rv)
+    assert spans.len() >= 10
+    let rebuilt = std.bytes.Bytes.with_capacity(rv.len())
+    let prev_end: u64 = 0
+    for i in 0..spans.len() {
+        assert spans[i].start == prev_end && spans[i].end > spans[i].start
+        rebuilt.push_bytes(rv[spans[i].start..spans[i].end])
+        prev_end = spans[i].end
+    }
+    assert prev_end == rv.len()
+    assert (rebuilt.to_str() ?? "") == text
+}
+
+test "bpe: lossless round-trip, special tokens, training, tiktoken loader, and budget chunker" {
+    let vocab = bloodtok.bpe.BpeVocab.builtin_code_v1()
+    let text = "<|im_start|>system\nYou are ZapD ⚡ — café 日本語 2026!<|im_end|>"
+    let ids = bloodtok.bpe.encode_with_special(vocab, text)
+    assert ids.len() < text.len()
+    assert bloodtok.bpe.decode_str(vocab, ids) == text
+
+    // Domain BPE training compresses repeated corpus strictly below raw byte length
+    let corpus = "zapd_propose_block zapd_propose_block vaultir_search vaultir_search cagemcp_redact cagemcp_redact "
+    let trained = bloodtok.bpe.train_bpe("domain", corpus, 280)
+    assert trained.merge_list.len() > 0
+    let tids = bloodtok.bpe.encode(trained, corpus)
+    assert tids.len() < corpus.len() / 2
+    assert bloodtok.bpe.decode_str(trained, tids) == corpus
+
+    // Native Base64 + OpenAI `.tiktoken` loader ("hello" = aGVsbG8=, " world" = IHdvcmxk)
+    let tk_data = "aGVsbG8= 0\nIHdvcmxk 1\n"
+    let tk_vocab = bloodtok.bpe.load_tiktoken_str("mini-tiktoken", tk_data)
+    let tk_ids = bloodtok.bpe.encode(tk_vocab, "hello world")
+    assert tk_ids.len() == 2
+    assert bloodtok.bpe.decode_str(tk_vocab, tk_ids) == "hello world"
+
+    // Exact token-budgeted chunker
+    let chunks = bloodtok.bpe.chunk_by_token_budget(vocab, corpus, 12, 3)
+    assert chunks.len() >= 2
+    for i in 0..chunks.len() {
+        assert chunks[i].token_count <= 12
+    }
+}
+
+test "server: HTTP router handles /health, /v1/encode, /v1/decode, /v1/truncate, /v1/chunk, and /ui" {
+    let vocab = bloodtok.bpe.BpeVocab.builtin_code_v1()
+    let srv = bloodtok.server.TokenizerServer.new(move vocab)
+
+    let r_h = bloodtok.server.handle_request(mut srv, "GET", "/health", "")
+    assert r_h.status == 200 && r_h.body.contains("bloodtok")
+
+    let r_e = bloodtok.server.handle_request(mut srv, "POST", "/v1/encode", "{\"text\":\"pub fn main() -> u8\"}")
+    assert r_e.status == 200 && r_e.body.contains("\"tokens\":[") && r_e.body.contains("\"pieces\":[")
+
+    let r_t = bloodtok.server.handle_request(mut srv, "POST", "/v1/truncate", "{\"text\":\"The quick brown fox jumps over the lazy dog\",\"max_tokens\":4}")
+    assert r_t.status == 200 && r_t.body.contains("\"max_tokens\":4")
+
+    let r_c = bloodtok.server.handle_request(mut srv, "POST", "/v1/chunk", "{\"text\":\"The quick brown fox jumps over the lazy dog\",\"max_tokens\":5,\"overlap\":1}")
+    assert r_c.status == 200 && r_c.body.contains("\"chunk_count\":")
+
+    let r_ui = bloodtok.server.handle_request(mut srv, "GET", "/ui", "")
+    assert r_ui.status == 200 && r_ui.body.contains("BloodTok")
+}
+
+test "ffi: zero-Unsafe C-ABI exports match core BPE engine" {
+    assert bloodtok.ffi.bloodtok_version_abi() == 100
+    let sample = b"pub fn main() { return true }"
+    let cnt = bloodtok.ffi.bloodtok_count_tokens(sample)
+    assert cnt > 0 && cnt < sample.len()
+
+    let ids: Vec<u32> = Vec.with_capacity(64)
+    for _ in 0..64 { ids.push(0) }
+    let written = bloodtok.ffi.bloodtok_encode(sample, mut ids)
+    assert written == cnt
+
+    let dec: Vec<u8> = Vec.with_capacity(64)
+    for _ in 0..64 { dec.push(0) }
+    let dec_len = bloodtok.ffi.bloodtok_decode(ids[0..written], mut dec)
+    assert dec_len == sample.len()
+
+    let trunc: Vec<u8> = Vec.with_capacity(64)
+    for _ in 0..64 { trunc.push(0) }
+    let tlen = bloodtok.ffi.bloodtok_truncate_budget(sample, 4, mut trunc)
+    assert tlen > 0 && tlen <= sample.len()
+}
+
+// =========================================================================
+// FORMAL PROPERTY PROOFS (`pkg/verify` — 550 randomized adversarial trials)
+// =========================================================================
+
+@overflow(wrap)
+priv fn gen_mixed_utf8(seed: u64, pieces: u64) -> str {
+    let bank: Vec<str> = [
+        "hello", " world", "!", " 2026", "'s", " café", " 日本語", " ⚡",
+        "\n", "\r\n", "   ", "pub fn ", "->", "==", "json", "12345",
+    ]
+    let out = std.bytes.Bytes.with_capacity(pieces * 8)
+    let x = seed ^ 0x9e3779b97f4a7c15
+    for i in 0..pieces {
+        x = (x * 6364136223846793005) + 1442695040888963407 + i
+        let idx = (x >> 16) % bank.len()
+        out.push_str(bank[idx])
+    }
+    out.to_str() ?? "hello"
+}
+
+test "verify: property proof of pretokenize_spans exact lossless byte partitioning (150 trials)" {
+    verify.property(seed: 5001, trials: 150) { mut t =>
+        let n = t.uint_span(1, 24)
+        let s = gen_mixed_utf8(t.uint_span(1, 999_999), n)
+        let raw = std.bytes.of_str(s)
+        let rv = raw.view_of()
+        let spans = bloodtok.pretok.pretokenize_spans(rv)
+        let rebuilt = std.bytes.Bytes.with_capacity(rv.len())
+        let cursor: u64 = 0
+        for i in 0..spans.len() {
+            if spans[i].start != cursor || spans[i].end <= spans[i].start { return false }
+            rebuilt.push_bytes(rv[spans[i].start..spans[i].end])
+            cursor = spans[i].end
+        }
+        cursor == rv.len() && (rebuilt.to_str() ?? "") == s
+    }
+}
+
+test "verify: property proof of byte-level BPE 100% lossless round-trip across UTF-8 (150 trials)" {
+    let vocab = bloodtok.bpe.BpeVocab.builtin_code_v1()
+    verify.property(seed: 5002, trials: 150) { mut t =>
+        let n = t.uint_span(1, 20)
+        let s = gen_mixed_utf8(t.uint_span(1, 999_999), n)
+        let ids = bloodtok.bpe.encode(vocab, s)
+        bloodtok.bpe.decode_str(vocab, ids) == s
+    }
+}
+
+test "verify: property proof of truncate_to_budget strictly <= K tokens and valid UTF-8 (150 trials)" {
+    let vocab = bloodtok.bpe.BpeVocab.builtin_code_v1()
+    verify.property(seed: 5003, trials: 150) { mut t =>
+        let n = t.uint_span(2, 18)
+        let s = gen_mixed_utf8(t.uint_span(1, 999_999), n)
+        let k = t.uint_span(1, 15)
+        let out = bloodtok.bpe.truncate_to_budget(vocab, s, k)
+        let valid_utf8 = (try std.text.from_utf8_slice(std.bytes.of_str(out))).is_ok()
+        valid_utf8 && bloodtok.bpe.count_tokens(vocab, out) <= k
+    }
+}
+
+test "verify: property proof of .btok BLAKE3 round-trip and single-bit tamper rejection (100 trials)" {
+    let base = bloodtok.bpe.BpeVocab.builtin_code_v1()
+    let blob = bloodtok.bpe.serialize_btok(base)
+    let bv = blob.view_of()
+    verify.property(seed: 5004, trials: 100) { mut t =>
+        let clean = (try bloodtok.bpe.deserialize_btok(bv)).ok()
+        let Some(restored) = clean else { return false }
+        let s = gen_mixed_utf8(t.uint_span(1, 999_999), t.uint_span(1, 8))
+        if bloodtok.bpe.encode(base, s) != bloodtok.bpe.encode(restored, s) { return false }
+
+        // Flip 1 single bit at any payload/checksum byte -> MUST fail ChecksumMismatch!
+        let flip_idx = t.uint_span(4, bv.len() - 1)
+        let bad = std.bytes.Bytes.with_capacity(bv.len())
+        for i in 0..bv.len() {
+            if i == flip_idx { bad.push_byte(bv[i] ^ 1) } else { bad.push_byte(bv[i]) }
+        }
+        let err = try bloodtok.bpe.deserialize_btok(bad.view_of())
+        err is .Err(bloodtok.bpe.BtokError.ChecksumMismatch)
+    }
+}

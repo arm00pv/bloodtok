@@ -1,0 +1,56 @@
+namespace bloodtok.ffi
+
+// Zero-`std.Unsafe` C-ABI Exports for embedding BloodTok (`bloodtok.dll` / `libbloodtok.so` / `libbloodtok.dylib`).
+
+@export("bloodtok_version_abi")
+pub fn bloodtok_version_abi() -> u32 {
+    100
+}
+
+@export("bloodtok_count_tokens")
+pub fn bloodtok_count_tokens(text_utf8: [u8]) -> u64 {
+    let buf = std.bytes.Bytes.with_capacity(text_utf8.len())
+    buf.push_bytes(text_utf8)
+    let v = bloodtok.bpe.BpeVocab.builtin_code_v1()
+    bloodtok.bpe.count_tokens(v, buf.to_str() ?? "")
+}
+
+@export("bloodtok_encode")
+pub fn bloodtok_encode(text_utf8: [u8], mut out_ids: [u32]) -> u64 {
+    let buf = std.bytes.Bytes.with_capacity(text_utf8.len())
+    buf.push_bytes(text_utf8)
+    let v = bloodtok.bpe.BpeVocab.builtin_code_v1()
+    let ids = bloodtok.bpe.encode_with_special(v, buf.to_str() ?? "")
+    let n = std.num.min(ids.len(), out_ids.len())
+    for i in 0..n {
+        out_ids[i] = ids[i]
+    }
+    n
+}
+
+@export("bloodtok_decode")
+pub fn bloodtok_decode(ids: [u32], mut out_utf8: [u8]) -> u64 {
+    let v = bloodtok.bpe.BpeVocab.builtin_code_v1()
+    let raw = bloodtok.bpe.decode_bytes(v, ids)
+    let rv = raw.view_of()
+    let n = std.num.min(rv.len(), out_utf8.len())
+    for i in 0..n {
+        out_utf8[i] = rv[i]
+    }
+    n
+}
+
+@export("bloodtok_truncate_budget")
+pub fn bloodtok_truncate_budget(text_utf8: [u8], max_tokens: u64, mut out_utf8: [u8]) -> u64 {
+    let buf = std.bytes.Bytes.with_capacity(text_utf8.len())
+    buf.push_bytes(text_utf8)
+    let v = bloodtok.bpe.BpeVocab.builtin_code_v1()
+    let truncated = bloodtok.bpe.truncate_to_budget(v, buf.to_str() ?? "", max_tokens)
+    let raw = std.bytes.of_str(truncated)
+    let rv = raw.view_of()
+    let n = std.num.min(rv.len(), out_utf8.len())
+    for i in 0..n {
+        out_utf8[i] = rv[i]
+    }
+    n
+}

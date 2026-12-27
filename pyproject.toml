@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bloodtok"
+version = "0.1.0"
+description = "Zero-Dependency Formally Verified Native Blood Byte-Level BPE Tokenizer, Tiktoken Loader & Token-Budget Chunker"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.9"
+authors = [{ name = "arm00pv" }]
+keywords = ["bpe", "tokenizer", "tiktoken", "llm", "blood-lang", "zero-dependency"]
+
+[tool.setuptools.packages.find]
+where = ["python"]

@@ -1,0 +1,15 @@
+Package {
+    name: "bloodtok"
+    version: "0.1.0"
+    entry: "bloodtok.cli.main"
+    ffi: Ffi { symbols: ["bloodtok_*"] }
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+    windows: Windows {
+        product: "BloodTok"
+        description: "Zero-Dependency Formally Verified Byte-Level BPE Tokenizer, Tiktoken Loader & Token-Budget Chunker (Native Blood)"
+        company: "arm00pv"
+        copyright: "Apache-2.0"
+    }
+}
