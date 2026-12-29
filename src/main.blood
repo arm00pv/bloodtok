@@ -42,7 +42,7 @@ priv fn load_vocab_from_flags(args: [str]) -> bloodtok.bpe.BpeVocab needs { std.
 }
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    print_line("BloodTok v0.1.0 — Zero-Dependency Byte-Level BPE Tokenizer (Native Blood)")?
+    print_line("BloodTok v0.3.0 — Zero-Dependency O(log P) Byte-Level BPE Tokenizer & Trainer (Native Blood)")?
     print_line("")?
     print_line("Usage: bloodtok <command> [options]")?
     print_line("")?
@@ -77,7 +77,7 @@ priv fn run_bench(as_json: bool) needs { std.sys.Stdio } fails { std.sys.IoError
 
     if as_json {
         let out = std.bytes.Bytes.with_capacity(256)
-        out.push_str("{\"engine\":\"bloodtok\",\"version\":\"0.1.0\",\"vocab_size\":")
+        out.push_str("{\"engine\":\"bloodtok\",\"version\":\"0.3.0\",\"vocab_size\":")
         out.push_u64(vocab.vocab_size())
         out.push_str(",\"corpus_bytes\":")
         out.push_u64(corpus.len())
@@ -98,7 +98,7 @@ priv fn run_bench(as_json: bool) needs { std.sys.Stdio } fails { std.sys.IoError
         return
     }
 
-    print_line("BloodTok v0.1.0 (Blood Native) -- Byte-Level BPE Tokenizer & Trainer")?
+    print_line("BloodTok v0.3.0 (Blood Native) -- O(log P) Byte-Level BPE Tokenizer & Trainer")?
     print_line("====================================================================")?
     print_line("  Built-in Vocab  : ${vocab.name} (${vocab.vocab_size()} tokens, ${vocab.merge_list.len()} merges)")?
     print_line("  Corpus Encoded  : ${corpus.len()} bytes -> ${ids.len()} tokens (lossless=${lossless})")?
