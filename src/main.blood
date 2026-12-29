@@ -135,7 +135,7 @@ pub fn main() -> u8 {
                 print_usage()?
             } else if cmd == "version" || cmd == "--version" || cmd == "-v" {
                 let abi = bloodtok.ffi.bloodtok_version_abi()
-                print_line("bloodtok 0.1.0 (abi=${abi}, Blood native byte-level BPE tokenizer)")?
+                print_line("bloodtok 0.3.0 (abi=${abi}, Blood native O(log P) byte-level BPE tokenizer & trainer)")?
             } else if cmd == "encode" {
                 let vocab = load_vocab_from_flags(args)
                 match extract_text_or_file(args) {

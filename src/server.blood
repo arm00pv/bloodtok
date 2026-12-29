@@ -54,7 +54,7 @@ priv fn status_text(code: u16) -> str {
 
 priv fn handle_health(srv: TokenizerServer) -> HttpResponse {
     let out = std.bytes.Bytes.with_capacity(192)
-    out.push_str("{\"status\":\"ok\",\"engine\":\"bloodtok\",\"version\":\"0.1.0\",\"vocab\":")
+    out.push_str("{\"status\":\"ok\",\"engine\":\"bloodtok\",\"version\":\"0.3.0\",\"vocab\":")
     bloodtok.pretok.push_json_str(mut out, srv.vocab.name)
     out.push_str(",\"vocab_size\":")
     out.push_u64(srv.vocab.vocab_size())
@@ -66,7 +66,7 @@ priv fn handle_health(srv: TokenizerServer) -> HttpResponse {
 
 priv fn handle_stats(srv: TokenizerServer) -> HttpResponse {
     let out = std.bytes.Bytes.with_capacity(256)
-    out.push_str("{\"engine\":\"bloodtok\",\"version\":\"0.1.0\",\"vocab\":")
+    out.push_str("{\"engine\":\"bloodtok\",\"version\":\"0.3.0\",\"vocab\":")
     bloodtok.pretok.push_json_str(mut out, srv.vocab.name)
     out.push_str(",\"vocab_size\":")
     out.push_u64(srv.vocab.vocab_size())
@@ -336,7 +336,7 @@ priv fn write_http_response(fd: std.os.Fd, resp: HttpResponse, keep_alive: bool)
     out.push_str(resp.content_type)
     out.push_str("\r\nContent-Length: ")
     out.push_u64(resp.body.len())
-    out.push_str("\r\nX-BloodTok-Version: 0.1.0")
+    out.push_str("\r\nX-BloodTok-Version: 0.3.0")
     if keep_alive {
         out.push_str("\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n")
     } else {
@@ -361,7 +361,7 @@ pub fn serve_http(
     let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
 
-    std.sys.Stdio.write_out("BloodTok v0.1.0 Byte-Level BPE Server (Blood Native) listening on http://127.0.0.1:${port}\n")?
+    std.sys.Stdio.write_out("BloodTok v0.3.0 Byte-Level BPE Server (Blood Native) listening on http://127.0.0.1:${port}\n")?
     std.sys.Stdio.write_out("  Visualizer UI : http://127.0.0.1:${port}/ui\n")?
     std.sys.Stdio.write_out("  Loaded Vocab  : ${srv.vocab.name} (${srv.vocab.vocab_size()} tokens, ${srv.vocab.merge_list.len()} merges)\n")?
 
