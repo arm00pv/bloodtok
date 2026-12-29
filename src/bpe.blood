@@ -207,7 +207,7 @@ pub fn encode(v: BpeVocab, text: str) -> Vec<u32> {
         key_b.push_bytes(sl)
         let key_opt = (try key_b.to_str()).ok()
         if key_opt is .Some(key_s) {
-            if cache.get_cloned(key_s) is .Some(cached) {
+            if cache.get_view(key_s) is .Some(cached) {
                 for j in 0..cached.len() { out.push(cached[j]) }
             } else {
                 let chunk_ids = encode_span_bytes(v, sl)
